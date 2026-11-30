@@ -46,9 +46,8 @@ def read_rc_header(h0, h1):
     info: dict
         Keys: posang (deg; NORTHANG, else PA_APER, else ROLL), c_star and
         c_coron (0-based x, y pixels; None if STARLOCX/Y are absent, as in
-        default L3 products), pxscale
-        (arcsec/pixel), wavel (microns), filter, mask, lyot, date, visit,
-        psfref and satspots.
+        default L3 products), pxscale (arcsec/pixel), wavel (microns), filter,
+        mask, lyot, date, visit, psfref and satspots.
     """
     if h1.get('DATALVL') not in ('L3', 'L4'):
         raise ValueError(f"DATALVL={h1.get('DATALVL')}; Winnie requires L3/L4 products from corgidrp.")
@@ -139,15 +138,24 @@ class RCDatabase:
             L3 files of the science and reference visits.
 
         pxscale: float
-            Pixel scale in arcsec/pixel. If not provided, read from the header
-            of the first SCI file.
+            Pixel scale in arcsec/pixel, overriding the header value. If not
+            provided, read from the header of the first SCI file. All other
+            metadata are still read from the headers.
 
         cwavel: float
-            Central wavelength in microns. If not provided, read from the
-            header of the first SCI file.
+            Central wavelength in microns, overriding the header value. If not
+            provided, read from the header of the first SCI file.
 
         concat: str
             Name of the concatenation. Defaults to 'RC_<n>'.
+
+        blurfwhm: float
+            FWHM (pixels) of any Gaussian blur applied to the data, added in
+            quadrature to the instrumental FWHM.
+
+        maskfile: str
+            Per-concat transmission map file, or 'NONE' (default) to use the
+            map from prepare_convolution.
 
         Returns
         -------
@@ -388,9 +396,9 @@ def rc_psf_grid_samples(optics, rvals_lamd=RC_GRID_RVALS, thvals_deg=RC_GRID_THV
                         source_spectrum=None, subsample=3, cache_dir=None, show_progress=True, sample_fn=None):
     """
     Noiseless corgisim PSF grid on a polar grid about the mask center, cached
-    on disk. Each sample is normalized to its own total (Kellen's
-    exit-pupil-like convention), so the mask and field-stop attenuation is
-    returned separately as `throughput` for the transmission map.
+    on disk. As for JWST in Winnie, each sample is normalized to unit total,
+    so the mask and field-stop attenuation is returned separately as
+    `throughput` for the transmission map.
 
     PSFs are centered on where the source actually lands. That position comes
     from a linear map (detector px = b + A @ offset_mas), measured once from
@@ -515,7 +523,7 @@ def _rc_grid_positions(rvals_lamd, thvals_deg):
 def _write_rc_psf_grid(path, grid, optics, osamp, fov_pixels, subsample):
     h = fits.Header()
     h['GRIDKEY'] = grid['key']
-    h['CGIMODE'], h['CORTYPE'], h['BANDPASS'] = optics.cgi_mode, optics.cor_type, str(optics.bandpass)
+    h['RCMODE'], h['CORTYPE'], h['BANDPASS'] = optics.cgi_mode, optics.cor_type, str(optics.bandpass)
     h['RES_MAS'] = (float(optics.res_mas), 'lambda/D used for the grid radii (mas)')
     h['OSAMP'], h['FOVPIX'], h['SUBSAMP'] = int(osamp), int(fov_pixels), int(subsample)
     h['NORM'] = (grid['norm'], 'unocculted on-axis total (FPM out)')
@@ -537,7 +545,7 @@ def _read_rc_psf_grid(path):
                     fov_pixels=hdul[0].header['FOVPIX'])
 
 
-def rc_grid_offsets(grid, res_mas, pxscale):
+def rc_grid_offsets(grid, pxscale):
     """
     Grid sample offsets from the mask center for Winnie, as ([r (arcsec),
     theta (deg)], [x, y] (arcsec)) in the data frame: the measured offset map
@@ -547,7 +555,7 @@ def rc_grid_offsets(grid, res_mas, pxscale):
     A = np.asarray(grid['offset_map_A'])
     scale = np.sqrt(abs(np.linalg.det(A)))
     rot = np.rad2deg(np.arctan2(A[1, 0] - A[0, 1], A[0, 0] + A[1, 1]))
-    r = grid['rvals_lamd']*res_mas*scale*u.Quantity(pxscale, u.arcsec/u.pixel).value
+    r = grid['rvals_lamd']*grid['res_mas']*scale*u.Quantity(pxscale, u.arcsec/u.pixel).value
     th = np.where(grid['rvals_lamd'] > 0, np.mod(grid['thvals_deg'] + rot, 360.), grid['thvals_deg'])
     xy = np.array([-r*np.sin(np.deg2rad(th)), r*np.cos(np.deg2rad(th))])
     return np.array([r, th]), xy
@@ -585,7 +593,7 @@ def generate_rc_psf_grid(inst, source_spectrum=None, shift=None, osamp=2, fov_pi
     if grid_file is not None and (grid['osamp'], grid['fov_pixels']) != (osamp, fov_pixels):
         raise ValueError(f"Grid file {grid_file} has osamp={grid['osamp']}, fov_pixels={grid['fov_pixels']}; "
                          f"got osamp={osamp}, fov_pixels={fov_pixels}.")
-    offsets_polar, offsets_xy = rc_grid_offsets(grid, grid['res_mas'], inst.pxscale)
+    offsets_polar, offsets_xy = rc_grid_offsets(grid, inst.pxscale)
     return grid['psfs'], grid['psfs'], offsets_polar, offsets_xy
 
 
@@ -602,7 +610,7 @@ def rc_transmission_map(inst, c_coron, osamp=2, shape=None, return_oversample=Tr
     ny, nx = shape
     grid = _rc_grid(optics, grid_file, osamp=osamp, fov_pixels=fov_pixels, source_spectrum=source_spectrum,
                     **grid_kwargs)
-    polar, _ = rc_grid_offsets(grid, grid['res_mas'], inst.pxscale)
+    polar, _ = rc_grid_offsets(grid, inst.pxscale)
     yg, xg = c_to_c_osamp(np.indices((ny*osamp, nx*osamp), dtype=np.float64), 1/osamp)
     x, y = xg - c_coron[0], yg - c_coron[1]
     if posang != 0:
@@ -819,7 +827,7 @@ class RCRDI(SpaceRDI):
         return super().make_derot_coron_maps(collapse_rolls=collapse_rolls, save_products=save_products,
                                              correct_distortion=correct_distortion)
 
-    def load_concat(self, concat, cropped_shape=None, align=True, combine_frames=True):
+    def load_concat(self, concat, cropped_shape=None, align=True, combine_frames=True, roll_tol=0.1):
         """
         Load data for an indicated concatenation in preparation for an RDI
         reduction.
@@ -846,6 +854,11 @@ class RCRDI(SpaceRDI):
             visit, as SpaceRDI does with the integrations of a JWST file. RC
             visits are many short L3 frames, one per file. If False, every
             frame is kept as its own image.
+
+        roll_tol: float
+            Rolls (deg) of one visit and type closer than this are one roll;
+            larger gaps split the visit (e.g. corgidrp mocks, where all frames
+            share a VISITID).
         """
         if isinstance(concat, numbers.Number):
             concat_str = list(self.database.obs.keys())[concat]
@@ -905,7 +918,18 @@ class RCRDI(SpaceRDI):
         posangs = np.array(posangs)
         # Visits are grouped by VISITID, but corgidrp's mocks give every frame the same one: split such a VISITID
         # by type and roll so that different rolls (or SCI and REF) are never combined.
-        keys = np.array([f"{v}_{'SCI' if s else 'REF'}{p:.2f}" for v, s, p in zip(visit_ids, sci, np.mod(posangs, 360))])
+        keys = np.array([f"{v}_{'SCI' if s else 'REF'}" for v, s in zip(visit_ids, sci)], dtype=object)
+        for k in np.unique(keys):
+            idx = np.where(keys == k)[0]
+            order = idx[np.argsort(np.mod(posangs[idx], 360))]
+            gaps = np.abs((np.diff(posangs[order]) + 180) % 360 - 180)
+            groups = np.concatenate([[0], np.cumsum(gaps > roll_tol)])
+            # Rolls just either side of 0/360 deg are one roll.
+            if groups[-1] > 0 and abs((posangs[order[-1]] - posangs[order[0]] + 180) % 360 - 180) <= roll_tol:
+                groups[groups == groups[-1]] = 0
+            for i, g in zip(order, groups):
+                keys[i] = f'{k}{g}'
+        keys = keys.astype(str)
         for v in np.unique(visit_ids):
             if len(np.unique(keys[visit_ids == v])) > 1:
                 visit_ids = np.where(visit_ids == v, keys, visit_ids)

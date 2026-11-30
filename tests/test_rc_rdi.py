@@ -136,6 +136,28 @@ def test_combine_frames(multi_frame_db):
     assert frames.imcube_ref.shape == (2*c.NREF, c.NY, c.NX)
 
 
+def test_roll_jitter(tmp_path):
+    """Frames of one SCI visit either side of a 0.01 deg rounding boundary stay one roll."""
+    rng = np.random.default_rng(2)
+    sci, ref = [], []
+    for i, rolls in enumerate([(-13.004, -13.006), (13.004, 13.006)]):
+        for k, roll in enumerate(rolls):
+            p = str(tmp_path / f'sci{i}_{k}.fits')
+            c._write_rc_file(p, roll, f'000010010010010010{i}', rng, planet=True)
+            sci.append(p)
+    p = str(tmp_path / 'ref.fits')
+    c._write_rc_file(p, 0.0, '0000100100100200100', rng, psfref=True)
+    db = RCDatabase(str(tmp_path / 'out'))
+    db.add_concat(sci, [p])
+    rdi = RCRDI(db, pad_data=None, verbose=False)
+    rdi.load_concat(0)
+    assert rdi.imcube_sci.shape == (2, c.NY, c.NX)
+
+    tight = RCRDI(db, pad_data=None, verbose=False)
+    tight.load_concat(0, roll_tol=1e-3)
+    assert tight.imcube_sci.shape == (4, c.NY, c.NX)
+
+
 def test_jackknife_multi_frame(multi_frame_db):
     rdi = RCRDI(multi_frame_db, pad_data=None, verbose=False)
     rdi.load_concat(0)

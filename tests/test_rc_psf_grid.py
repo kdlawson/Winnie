@@ -8,6 +8,7 @@ import conftest as c
 from winnie import RCRDI
 from winnie.roman import (RCDatabase, RCInstrument, generate_rc_psf_grid, rc_grid_offsets, rc_psf_grid_key,
                           rc_psf_grid_samples, rc_transmission_map)
+from winnie.utils import rotate_image
 
 RES_MAS = 50.0      # lambda/D of the fake optics (mas)
 PX_MAS = 20.0       # fake "corgisim" pixel (mas); the data use c.PXSCALE
@@ -85,7 +86,7 @@ def test_throughput(tmp_path):
 
 def test_offsets(tmp_path):
     grid = _grid(tmp_path)
-    polar, xy = rc_grid_offsets(grid, RES_MAS, c.PXSCALE)
+    polar, xy = rc_grid_offsets(grid, c.PXSCALE)
     # Radii in the data frame include the measured plate-scale error.
     assert np.allclose(polar[0], grid['rvals_lamd']*RES_MAS*SCALE/PX_MAS*c.PXSCALE, rtol=1e-3)
     assert np.allclose(np.hypot(*xy), polar[0])
@@ -143,7 +144,13 @@ def test_transmission_map(tmp_path):
     rot = rc_transmission_map(inst, cc, osamp=OSAMP, shape=shape, posang=180, c_star=cc + [5, 0], **kw)
     iy, ix = np.unravel_index(np.argmin(rot), rot.shape)
     assert np.hypot(*(np.array([ix, iy])/OSAMP - 0.25 - (cc + [10, 0]))) < 0.5
-    small = rc_transmission_map(inst, cc, osamp=OSAMP, shape=shape, return_oversample=False, **kw)
+    # 90 deg tells +theta from -theta: the mask center goes where the JWST convention (rotate_image by -posang) puts it.
+    cs = cc + [6, 0]
+    rot90 = rc_transmission_map(inst, cc, osamp=1, shape=shape, posang=90, c_star=cs, **kw)
+    ref = rotate_image(rc_transmission_map(inst, cc, osamp=1, shape=shape, **kw), -90, cent=cs, cval0=1)
+    assert np.array_equal(np.unravel_index(np.nanargmin(rot90), shape), np.unravel_index(np.nanargmin(ref), shape))
+    assert np.array_equal(np.unravel_index(np.nanargmin(rot90), shape), (24, 36))
+    small =rc_transmission_map(inst, cc, osamp=OSAMP, shape=shape, return_oversample=False, **kw)
     assert small.shape == shape
 
 

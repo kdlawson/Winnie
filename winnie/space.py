@@ -690,11 +690,12 @@ class SpaceRDI:
         else:
             im_rolls = err_rolls = None
 
-        products = getattr(self, 'reduction_class', SpaceReduction)(spacerdi=self, im=im_col, rolls=im_rolls,
-                                err=err_col, err_rolls=err_rolls,
-                                c_star_out=self.c_star, c_coron_out=c_coron_out,
-                                derotated=derotate, distortion_corrected=correct_distortion,
-                                output_ext=output_ext, reduc_label=reduc_label)
+        reduction_class = getattr(self, 'reduction_class', SpaceReduction)
+        products = reduction_class(spacerdi=self, im=im_col, rolls=im_rolls,
+                                   err=err_col, err_rolls=err_rolls,
+                                   c_star_out=self.c_star, c_coron_out=c_coron_out,
+                                   derotated=derotate, distortion_corrected=correct_distortion,
+                                   output_ext=output_ext, reduc_label=reduc_label)
 
         products.primary_header.update(header_dict)
 
@@ -1103,11 +1104,12 @@ class SpaceRDI:
         if self.convolver is None or convolver_args != self.convolver_args: # If the convolver is not already set up or the args have changed
             if convolver_basedir is None:
                 convolver_basedir = self.output_dir
-            self.convolver = getattr(self, 'convolution_class', SpaceConvolution)(database=self.database, source_spectrum=source_spectrum, ncores=self.ncores, use_gpu=self.use_gpu,
-                                              verbose=self.verbose, show_plots=self.show_plots, show_progress=True, overwrite=self.overwrite,
-                                              output_basedir=convolver_basedir, output_subdir=convolver_subdir, fetch_opd_by_date=fetch_opd_by_date,
-                                              pad_data=self.pad_data, efficient_saving=self.efficient_saving, convolution_method=convolution_method,
-                                              use_distorted_psfs=use_distorted_psfs)
+            convolution_class = getattr(self, 'convolution_class', SpaceConvolution)
+            self.convolver = convolution_class(database=self.database, source_spectrum=source_spectrum, ncores=self.ncores, use_gpu=self.use_gpu,
+                                               verbose=self.verbose, show_plots=self.show_plots, show_progress=True, overwrite=self.overwrite,
+                                               output_basedir=convolver_basedir, output_subdir=convolver_subdir, fetch_opd_by_date=fetch_opd_by_date,
+                                               pad_data=self.pad_data, efficient_saving=self.efficient_saving, convolution_method=convolution_method,
+                                               use_distorted_psfs=use_distorted_psfs)
             self.convolver_args = convolver_args
 
         if self.concat != self.convolver.concat:
@@ -1696,10 +1698,11 @@ class SpaceRDI:
         else:
             im_deconv = None
 
-        products = getattr(self, 'reduction_class', SpaceReduction)(spacerdi=self, im=im_deconv, rolls=rolls_deconv,
-                                  c_star_out=reduc.c_star, c_coron_out=reduc.c_coron,
-                                  derotated=reduc.derotated, distortion_corrected=reduc.distortion_corrected,
-                                  output_ext=f'{reduc.output_ext}_{output_suffix}', reduc_label=reduc_label)
+        reduction_class = getattr(self, 'reduction_class', SpaceReduction)
+        products = reduction_class(spacerdi=self, im=im_deconv, rolls=rolls_deconv,
+                                   c_star_out=reduc.c_star, c_coron_out=reduc.c_coron,
+                                   derotated=reduc.derotated, distortion_corrected=reduc.distortion_corrected,
+                                   output_ext=f'{reduc.output_ext}_{output_suffix}', reduc_label=reduc_label)
         
         if save_products:
             try:
