@@ -227,6 +227,13 @@ def test_grid_file(rdi, tmp_path):
                                 grid_kwargs=dict(grid_file=path))
 
 
+def test_missing_grid_input(rdi):
+    # Through prepare_convolution too, not only generate_rc_psf_grid: the clear error, not KeyError.
+    for gk in ({}, dict(optics=None)):
+        with pytest.raises(ValueError, match='optics'):
+            rdi.prepare_convolution(osamp=OSAMP, fov_pixels=FOV, grid_fn=generate_rc_psf_grid, grid_kwargs=gk)
+
+
 def test_deconvolution(rdi, tmp_path):
     # No SIAF aperture: the transmission map must not go through the JWST distortion model.
     _prepare(rdi, tmp_path)

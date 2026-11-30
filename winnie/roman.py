@@ -553,12 +553,15 @@ def rc_grid_offsets(grid, res_mas, pxscale):
     return np.array([r, th]), xy
 
 
+_RC_GRID_INPUT_MSG = 'RC PSF grids need grid_kwargs=dict(optics=CorgiOptics(...)) or dict(grid_file=...).'
+
+
 def _rc_grid(optics, grid_file, **kwargs):
     """Grid from a saved grid file (no corgisim needed) or from rc_psf_grid_samples."""
     if grid_file is not None:
         return _read_rc_psf_grid(grid_file)
     if optics is None:
-        raise ValueError('RC PSF grids need grid_kwargs=dict(optics=CorgiOptics(...)) or dict(grid_file=...).')
+        raise ValueError(_RC_GRID_INPUT_MSG)
     return rc_psf_grid_samples(optics, **kwargs)
 
 
@@ -643,6 +646,8 @@ def _grid_tag(grid_fn, grid_kwargs, fov_pixels, osamp, source_spectrum):
     if grid_fn is generate_rc_psf_grid and grid_kwargs.get('grid_file') is not None:
         return fits.getheader(grid_kwargs['grid_file'])['GRIDKEY'][:8]
     if grid_fn is generate_rc_psf_grid:
+        if grid_kwargs.get('optics') is None:
+            raise ValueError(_RC_GRID_INPUT_MSG)
         kw = {k: v for k, v in grid_kwargs.items() if k in ('rvals_lamd', 'thvals_deg', 'subsample', 'sample_fn')}
         return rc_psf_grid_key(grid_kwargs['optics'], osamp=osamp, fov_pixels=fov_pixels,
                                source_spectrum=source_spectrum, **kw)[:8]
