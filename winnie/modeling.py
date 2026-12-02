@@ -13,6 +13,7 @@ from astropy.io import fits
 from webbpsf_ext import image_manip
 from astropy.convolution import Gaussian2DKernel
 from vip_hci.fm import ScatteredLightDisk
+from IPython.display import clear_output
 
 try:
     import stpsf
@@ -29,6 +30,173 @@ _RING_PARAM_DEFAULTS = dict(pa=[90., -360., 360.], # -360 to +360 to avoid disco
                             gamma=[2., 0.1, 6.],
                             e=[0., 0., 0.9],
                             omega=[0.,-90.,90.])
+
+
+def lmfit_nrings_nptsrc_init(ptsrc_params=[], ring_params=[], vary_beta=False, vary_gamma=False, vary_e=False, coplanar_rings=True, coeccentric_rings=True, spf='twohg',
+                             ptsrc_dxy_range=0.5, ptsrc_det_blur=None, ptsrc_sky_blur=None, vary_dist_coeffs=False, siaf_aper=None, autoscale_all=True):
+    """
+    Initializes an LMFIT parameters object for a circumstellar scene composed of N_rings rings and N_ptsrc point sources. 
+    
+    ptsrc_params is a list where each entry is a dictionary containing at least 'dx' and 'dy' (in arcsec) of a point-like source relative to the star, 
+    with an optional 3rd entry, 'flux', to initialize the flux (in mJy) of the source. Coordinates should be in the North-up frame with positive 'dx'
+    to the west of the star, and positive 'dy' to the north of the star.
+    
+    ring_params is a list where each entry is a dictionary containing at least 'r0', the fiducial radius (in au) of the ring. If a dictionary key is
+    array-like with three entries, the values are assumed to be [initial, min, max]. Other valid entries are 'pa', 'incl', 'ain', 'aout', 'h0', 'beta',
+    'gamma', 'e', and 'omega'. Note: if coplanar_rings is True, the PA and incl input for any rings after the first will be ignored. Likewise for 
+    coeccentric_rings and e / omega. 
+    
+    vary_beta, vary_gamma, and vary_e dictate whether these optional parameters are set to vary (all False by default; vary_e also sets omega to vary).
+    
+    coplanar_rings: if True, all rings are required to have the same inclination and PA. Otherwise, each ring's PA and inclination vary separately.
+    
+    coeccentric_rings: if True, all rings have the same eccentricity and argument of periapsis. 
+
+    spf: either 'twohg', 'onehg', or 'isotropic'
+        'twohg': the scattering phase function (SPF) for each ring is described by the linear combination (weight varying) of two Henyey-Greenstein (HG) SPFs, 
+                 each with a varying asymmetry parameter (g1 and g2).
+        'onehg': the scattering phase function (SPF) for each ring is described by a single HG SPF with a single varying parameter, g1.
+        'isotropic': Isotropic scattering is emulated by fixing the asymmetry parameter for a single HG SPF to 0.
+    
+    ptsrc_dxy_range: the maximum offset of each point source from the initial position provided.
+    
+    ptsrc_det_blur: either None, 'gaussian', or 'gaussian2d'. If None, point sources get no additional blurring. 
+                    If 'gaussian', point sources are blurred using a single-parameter 2D gaussian (equal sigma in x and y range). 
+                    If 'gaussian2d', point sources are blurred with a different x and y sigma, with angle theta relative to the detector frame — i.e., 
+                    suitable for emulating extra detector effects for sources that are truly point-like.
+                    
+    ptsrc_sky_blur: either None, 'gaussian', or 'gaussian2d'. If None, point sources get no additional blurring. 
+                    If 'gaussian', point sources are blurred using a single-parameter 2D gaussian (equal sigma in x and y range). 
+                    If 'gaussian2d', point sources are blurred with a different x and y sigma, with angle theta relative to the sky frame — i.e., 
+                    suitable for emulating slightly extended sources (e.g., marginally resolved background galaxies)
+                    
+    vary_dist_coeffs: if True, will include a subset of astrometric distortion parameters, initialized based on pysiaf values. If a list of coefficient names
+                      (e.g., "Sci2IdlX10"), only the included entries will be set to vary.
+    
+    siaf_aper: a PySIAF aperture object corresponding to the observations being fit (can use wdb.siaf_aper, or prepare one separately with 
+               winnie.distortion.get_siaf_aper()). Only used if vary_dist_coeffs is not False.
+                        
+    """
+    if ptsrc_det_blur not in [None, 'gaussian', 'gaussian2d']:
+        raise ValueError("ptsrc_det_blur must be None, 'gaussian', or 'gaussian2d'")
+        
+    if ptsrc_sky_blur not in [None, 'gaussian', 'gaussian2d']:
+        raise ValueError("ptsrc_sky_blur must be None, 'gaussian', or 'gaussian2d'")
+    
+    init_params = lmfit.Parameters()
+    
+    #########################
+    # Disk / ring components:
+    #########################
+    
+    vary_ring_pars = dict(r0=True, 
+                     pa=True,
+                     incl=True,
+                     ain=True,
+                     aout=True,
+                     h0=True,
+                     beta=vary_beta,
+                     gamma=vary_gamma,
+                     e=vary_e,
+                     omega=vary_e)
+    
+    for i, entry in enumerate(ring_params):
+        if 'r0' not in entry:
+            raise ValueError("Each dictionary of ring parameters must contain at least 'r0'.")
+        
+        if np.size(entry['r0']) == 3:
+            v0, vmin, vmax = entry['r0']
+        else:
+            v0, vmin, vmax = entry['r0'], 1., 1000.
+         
+        init_params.add(f'r0_{i+1}', value=v0, min=vmin, max=vmax)
+        
+        for key in _RING_PARAM_DEFAULTS:
+            if (i>0) and np.any([(key in ['pa', 'incl']) and coplanar_rings,
+                                 (key in ['e','omega']) and coeccentric_rings]):
+                init_params.add(f'{key}_{i+1}', expr=f'{key}_1')
+                
+            else:
+                if key not in entry:
+                    v0, vmin, vmax = _RING_PARAM_DEFAULTS[key]
+                elif np.size(entry[key]) == 3:
+                    v0, vmin, vmax = entry[key]
+                else:
+                    v0, vmin, vmax = entry[key], _RING_PARAM_DEFAULTS[key][1], _RING_PARAM_DEFAULTS[key][2]
+                    
+                init_params.add(f'{key}_{i+1}', value=v0, min=vmin, max=vmax, vary=vary_ring_pars[key])
+            
+        # Scattering parameters
+        if spf == 'isotropic':
+            init_params.add(f'g1_{i+1}',   value=0.0, min=-0.99, max=0.99, vary=False)
+        else:
+            init_params.add(f'g1_{i+1}',   value=0.8, min=0., max=0.99, vary=True)
+    
+        if spf == 'twohg':
+            init_params.add(f'g2_{i+1}',  value=-0.2, min=-0.99, max=0.99, vary=True)
+            init_params.add(f'wg1_{i+1}', value=0.65, min=0.0, max=1.0, vary=True)
+        else:
+            init_params.add(f'g2_{i+1}',  value=0.0, min=-0.99, max=0.99, vary=False)
+            init_params.add(f'wg1_{i+1}', value=1.0, min=0.0,   max=1.0,  vary=False)  
+        
+        init_params.add(f'F_{i+1}', value=1, min=0.01, max=100, vary=(False if autoscale_all else (i>0)))
+           
+    ################
+    # Point sources:
+    ################
+    
+    for i, entry in enumerate(ptsrc_params):
+        if ('dx' not in entry) or ('dy' not in entry):
+            raise ValueError("Each dictionary of point source parameters must contain at least 'dx' and 'dy'.")
+            
+        init_params.add(f'ptsrc_dx_{i+1}',   value=entry['dx'], min=entry['dx']-ptsrc_dxy_range, max=entry['dx']+ptsrc_dxy_range, vary=True)
+        init_params.add(f'ptsrc_dy_{i+1}',   value=entry['dy'], min=entry['dy']-ptsrc_dxy_range, max=entry['dy']+ptsrc_dxy_range, vary=True)
+        init_params.add(f'ptsrc_flux_{i+1}', value=(1 if (('flux' not in entry) or autoscale_all) else entry['flux']), min=0., max=np.inf, vary=(not autoscale_all))
+        
+        if ptsrc_det_blur is not None:
+            init_params.add(f'ptsrc_detxsig_{i+1}', value=1e-10, min=1e-10, max=10, vary=True)
+            if ptsrc_det_blur == 'gaussian':
+                init_params.add(f'ptsrc_detysig_{i+1}', expr=f'ptsrc_detxsig_{i+1}')
+                init_params.add(f'ptsrc_dettheta_{i+1}', value=0.0, vary=False)
+            else:
+                init_params.add(f'ptsrc_detysig_{i+1}', value=1e-10, min=1e-10, max=10, vary=True)
+                init_params.add(f'ptsrc_dettheta_{i+1}', value=0.0, min=-180, max=180, vary=True)
+                
+        if ptsrc_sky_blur is not None:
+            init_params.add(f'ptsrc_skyxsig_{i+1}', value=1e-10, min=1e-10, max=10, vary=True)
+            if ptsrc_sky_blur == 'gaussian':
+                init_params.add(f'ptsrc_skyysig_{i+1}', expr=f'ptsrc_skyxsig_{i+1}')
+                init_params.add(f'ptsrc_skytheta_{i+1}', value=0.0, vary=False)
+            else:
+                init_params.add(f'ptsrc_skyysig_{i+1}', value=1e-10, min=1e-10, max=10, vary=True)
+                init_params.add(f'ptsrc_skytheta_{i+1}', value=0.0, min=-180, max=180, vary=True)
+    
+    #########################
+    # Astrometric distortion:
+    #########################
+    
+    if isinstance(vary_dist_coeffs, bool):
+        if vary_dist_coeffs:
+            varying_dist_coeffs=['Sci2IdlX10', 'Sci2IdlY10', 'Sci2IdlY11']
+        else:
+            varying_dist_coeffs=[]
+
+    else: # assume its a list of coeff names
+        varying_dist_coeffs = vary_dist_coeffs
+        
+    if len(varying_dist_coeffs) != 0:
+        if siaf_aper is None:
+            raise ValueError("If vary_dist_coeffs is not False, you must also provide 'siaf_aper', a PySIAF aperture object for your observing aperture!")
+
+        for par in varying_dist_coeffs:
+            if siaf_aper.__dict__[par] == 0:
+                print(f'Warning: {par} is zero in PySIAF! Varying this parameter may produce problematic results!')
+            if par in ['Sci2IdlX10', 'Sci2IdlY11']:
+                init_params.add(par, value=siaf_aper.__dict__[par], vary=True, min=siaf_aper.__dict__[par]*0.95, max=siaf_aper.__dict__[par]*1.05)
+            else:
+                init_params.add(par, value=siaf_aper.__dict__[par], vary=True, min=-0.1, max=0.1)
+                
+    return init_params
 
 
 def get_ptsrc_model_coords(dxy_northup, posang, xy_star_sci, xy_mask_sci, siaf_aper, pxscale=None, distorted_coords=False):
@@ -172,6 +340,289 @@ def generate_nptsrc_model_cube(spacerdi, ptsrc_params, ptsrc_hduls=None, blur_pa
     if return_components:
         return hcube
     return np.nansum(hcube, axis=0)
+
+
+counter=0
+
+def obj_fn(p, rdi_reduc, wdb, roi, distance, ptsrc_hduls=None, err_weighting=False, rmax_accuracy=None,
+           halfNbSlices=25, return_soln=False, q_clip=None, modelcubes_in=[], modellabels_in=[], fmreducs_in=[], autoscale_in=[],
+           disk_model_osamp=1, ptsrc_gen_kwargs={}, distorted_coords=True, add_fm_eps=True, count=True, clear_each_call=True):
+    """
+    Parameters
+    ----------
+    p: lmfit.parameter.Parameters
+        LMFit parameters object as initialized by lmfit_nrings_nptsrc_init()
+        and updated by the optimizer.
+        
+    rdi_reduc: winnie.space.SpaceReduction
+        An RDI reduction of the data using the current settings in 'wdb', the
+        Winnie SpaceRDI object; the forward-modeled disk image will be compared
+        to rdi_reduc.rolls
+        
+    wdb: winnie.space.SpaceRDI
+        The Winnie SpaceRDI object that was used to generate rdi_reduc
+        
+    roi: numpy.ndarray
+        Boolean 'region of interest' array having the same shape as
+        rdi_reduc.im that indicates which pixels should be included in the
+        goodness of fit evaluation.
+        
+    distance: float
+        Distance to the target star in parsecs — used to generate disk models.
+        
+    ptsrc_hduls: list of list of astropy.io.fits.HDUList
+        Contains one list for each roll, which contains one STPSF HDUList for
+        each point source being modeled. If None, will generate the HDULists on
+        the fly for any point source parameters in p. Leaving as None during
+        optimization will add an enormous amount of runtime.
+    
+    err_weighting: bool or numpy.ndarray
+        If err_weighting is True, the array stored in rdi_reduc.err_rolls is
+        used to weight the residuals. If an array of the same shape as
+        rdi_reduc.rolls, then that array is used instead. If False, residuals
+        are not weighted.
+        
+    rmax_accuracy: float
+        The largest separation (in au) at which to calculate the disk model. If
+        None, defaults to the edge of the FOV.
+        
+    halfNbSlices: int
+        The number of planar slices to compute above and below the disk
+        midplane when generating the raw disk model.
+        
+    return_soln: bool
+        If True, rather than returning a residual array, returns the forward
+        modeled image and some other items
+        
+    q_clip: tuple or list or numpy.ndarray
+        If not None, q_clip gives a lower and upper quantile bound for the
+        residuals. Any values outside the quantile range are clipped when
+        evaluating goodness of fit. Can be useful for data with significant
+        artifacts within the region of interest (e.g., poor reference match,
+        uncorrected hot pixels, etc). E.g., q_clip = [5,95] will compute
+        goodness of fit using only the inner 5th-95%ile of the distribution of
+        residual pixel values in your region of interest.
+    
+    modelcubes_in: list
+        Convolved model cubes with shape matching wdb.imcube_sci. Each entry
+        corresponds to a different component of the model not being explicitly
+        varied (e.g., the 'softwarebg' term in the Tutorial 6 notebook)
+    
+    modellabels_in: list
+        String labels corresponding to the entries in modelcubes_in.
+
+    fmreducs_in: list
+        Forward modeled reductions of the entries in modelcubes_in. 
+
+    autoscale_in: list
+        Whether or not to automatically rescale the brightness of the
+        corresponding component in modelcubes_in/fmreducs_in. 
+        
+    disk_model_osamp: int
+        Oversampling factor for the raw disk model. Values > 1 will increase
+        runtimes but may be necessary for especially compact and/or narrow disks.
+
+    ptsrc_gen_kwargs: dict
+        Additional keyword arguments to pass to generate_ptsrc_hduls() if point
+        sources are being modeled and ptsrc_hduls is None.
+
+    distorted_coords: bool
+        If True, any point source positions are interpreted as distorted (i.e.,
+        north-up stellocentric offsets naively assuming a uniform pixelscale of
+        wdb.pxscale). If False, positions are interpreted as undistorted (i.e.,
+        'idl' coordinates in SIAF terms).
+
+    add_fm_eps: bool
+        If True, adds a negligible random noise term to each image being forward
+        modeled. Avoids a crash in the RDI coefficient calculation when the
+        model is exactly zero across the entire optimization zone.
+
+    count: bool
+        If True, will advance and display a counter during the optimization.
+        Requires setting 'counter = 0' somewhere outside of the function.
+    
+    clear_each_call: bool
+        If True, clears the output every time the function is called. Mostly to
+        prevent accumulating a large number of print statements if the loop
+        triggers a warning somewhere.
+    """
+
+    pdict = p.valuesdict()
+
+    global pdict_current
+    pdict_current = deepcopy(pdict)
+
+    if isinstance(err_weighting, bool):
+        if err_weighting:
+            sig = rdi_reduc.err_rolls
+        else:
+            sig = 1
+    else:
+        sig = err_weighting
+
+    Nptsrc = 0
+    Nring = 0
+    
+    dist_coeffs = {}
+    for par in p:
+        if par.startswith('ptsrc_dx_'):
+            Nptsrc += 1
+        elif par.startswith('r0_'):
+            Nring += 1
+        elif par.startswith('Sci2Idl'):
+            dist_coeffs[par] = pdict.pop(par)
+            
+    if len(dist_coeffs) == 0:
+        siaf_aper = wdb.siaf_aper
+        ptsrc_ext = 2
+    else:
+        siaf_aper = get_siaf_aper(wdb._aperturename, wdb._instrument, Sci2Idl_coeffs=dist_coeffs)
+        ptsrc_ext = 0
+        
+    autoscale = []
+    modelcubes = []
+    modellabels = []
+    fmreducs = []
+    modelcoeffs0 = []
+
+    if Nptsrc != 0:
+        npad = (3 if (ptsrc_ext==0) else 0)
+        ptsrc_params = []
+        blur_params = {}
+        for i in range(Nptsrc):
+            ptsrc_params.append(dict(dx=pdict.pop(f'ptsrc_dx_{i+1}'),
+                                     dy=pdict.pop(f'ptsrc_dy_{i+1}'),
+                                     flux=pdict.pop(f'ptsrc_flux_{i+1}', 1)))
+            if (f'ptsrc_detxsig_{i+1}' in pdict):
+                blur_params[f'detxsig_{i+1}']=pdict.pop(f'ptsrc_detxsig_{i+1}')
+                blur_params[f'detysig_{i+1}']=pdict.pop(f'ptsrc_detysig_{i+1}')
+                blur_params[f'dettheta_{i+1}']=pdict.pop(f'ptsrc_dettheta_{i+1}')
+            if (f'ptsrc_skyxsig_{i+1}' in pdict):
+                blur_params[f'skyxsig_{i+1}']=pdict.pop(f'ptsrc_skyxsig_{i+1}', 0)
+                blur_params[f'skyysig_{i+1}']=pdict.pop(f'ptsrc_skyysig_{i+1}', 0)
+                blur_params[f'skytheta_{i+1}']=pdict.pop(f'ptsrc_skytheta_{i+1}', 0)
+
+        ptsrc_modelcubes = generate_nptsrc_model_cube(wdb, ptsrc_params, ptsrc_hduls=ptsrc_hduls, return_components=True, 
+                                                      distorted_coords=distorted_coords, siaf_aper=siaf_aper, npad=npad, 
+                                                      ext=ptsrc_ext, blur_params=blur_params, **ptsrc_gen_kwargs)
+        
+        for i,modelcube in enumerate(ptsrc_modelcubes):
+            if npad != 0:
+                modelcube = modelcube[:, npad:-npad, npad:-npad]
+            modelcube[np.isnan(wdb.imcube_sci)] = np.nan
+            modelcubes.append(modelcube)
+            modellabels.append(f'ptsrc{i+1}')
+            # A flux that varies or is fixed to anything but 1 turns off autoscaling. This has to check p, because the fluxes were popped from pdict above.
+            if (f'ptsrc_flux_{i+1}' in p) and ((p[f'ptsrc_flux_{i+1}'].vary) or (p[f'ptsrc_flux_{i+1}'].value != 1)):
+                autoscale.append(False)
+            else:
+                autoscale.append(True)
+            modelcoeffs0.append(1) # The flux (if any) is already applied to the model cube
+
+    if Nring != 0:
+        raw_model_pxscale = wdb.pxscale/disk_model_osamp
+        raw_model_center = c_to_c_osamp(wdb.c_star, disk_model_osamp)
+        raw_disk_components = disk_model_osamp**2 * grater_nring_2hg_disk_model(**pdict, cent=raw_model_center,
+                                                                               distance=distance, nx=wdb.nx*disk_model_osamp, ny=wdb.ny*disk_model_osamp, pxscale=raw_model_pxscale,
+                                                                               rmax_accuracy=rmax_accuracy, halfNbSlices=halfNbSlices, return_components=True)
+
+        for i,raw_model in enumerate(raw_disk_components):
+            modelcube = wdb.convolver.convolve_model(raw_model, pxscale_in=raw_model_pxscale, c_star_in=raw_model_center, distortion_aper=siaf_aper)
+            modelcube[np.isnan(wdb.imcube_sci)] = np.nan
+            modelcubes.append(modelcube)
+            modellabels.append(f'ring{i+1}')
+            if ((f'F_{i+1}' in pdict) and ((p[f'F_{i+1}'].vary) or (p[f'F_{i+1}'].value != 1)) or 
+                (f'flux_max_{i+1}' in pdict) and ((p[f'flux_max_{i+1}'].vary) or (p[f'flux_max_{i+1}'].value != 1))):
+                autoscale.append(False)
+            else:
+                autoscale.append(True)
+            modelcoeffs0.append(1)
+
+    if add_fm_eps: 
+        eps = np.random.normal(scale=1e-32, size=(wdb.ny, wdb.nx))
+    else:
+        eps = 0
+
+    for modelcube in modelcubes:
+        wdb.set_circumstellar_model(modelcube+eps)
+        fmrdi = wdb.run_rdi(forward_model=True, save_products=False, collapse_rolls=True, derotate=rdi_reduc.derotated, correct_distortion=rdi_reduc.distortion_corrected)
+        fmreducs.append(fmrdi)
+
+    modelcubes = deepcopy([*modelcubes_in, *modelcubes])
+    modellabels = deepcopy([*modellabels_in, *modellabels])
+    fmreducs = deepcopy([*fmreducs_in, *fmreducs])
+    autoscale = np.array([*autoscale_in, *autoscale]).astype(bool)
+    modelcoeffs = np.array([*np.repeat(1, len(modelcubes_in)), *modelcoeffs0], dtype=rdi_reduc.rolls.dtype)
+
+    fmimages = np.array([r.rolls for r in fmreducs])
+
+    # fixed model component
+    if np.any(~autoscale):
+        fmrdi_fixed = np.tensordot(modelcoeffs[~autoscale], fmimages[~autoscale], axes=(0,0))
+    else:
+        fmrdi_fixed = 0
+
+    if np.any(autoscale):
+        if roi.ndim == 3:
+            scale_optzone = np.all(roi, axis=0)
+        else:
+            scale_optzone = roi
+        autoscale_coeffs = compute_rdi_coefficients((rdi_reduc.rolls-fmrdi_fixed)[np.newaxis, :]/sig,
+                                                    fmimages[autoscale]/sig,
+                                                    [scale_optzone])
+        
+        modelcoeffs[autoscale] = np.median(autoscale_coeffs, axis=(0,1,3))
+
+    fmrdi_composite = np.tensordot(modelcoeffs, fmimages, axes=(0,0))
+
+    if return_soln:
+        fmrdi_composite_reduc = deepcopy(fmreducs[0])
+        if rdi_reduc.derotated:
+            fmrdi_composite_reduc.im *= 0
+        for i,fmreduc in enumerate(fmreducs):
+            modelcubes[i] *= modelcoeffs[i]
+            if fmreduc.rolls is not None:
+                fmreduc.rolls *= modelcoeffs[i]
+            if rdi_reduc.derotated:
+                fmreduc.im *= modelcoeffs[i]
+            fmreduc.reduc_label = fmreduc.reduc_label+f', {modellabels[i]}'
+            new_output_ext = f'{rdi_reduc.output_ext}_{modellabels[i]}_fwdmod'
+            fmreduc.filename = fmreduc.filename.replace(f'{fmreduc.output_ext}'+'_i2d.fits', new_output_ext+'_i2d.fits')
+            fmreduc.output_ext = new_output_ext
+            fmreducs[i] = fmreduc
+            if rdi_reduc.derotated:
+                fmrdi_composite_reduc.im += fmreduc.im
+
+        if Nring != 0:
+            raw_disk_components = image_manip.frebin(raw_disk_components, scale=1/disk_model_osamp, total=False)
+            for i in range(Nring):
+                raw_disk_components[i] *= modelcoeffs[np.array(modellabels) == f'ring{i+1}'][0]
+        else:
+            raw_disk_components = None
+
+        fmrdi_composite_reduc.rolls = fmrdi_composite
+
+        modelcube_composite = np.sum(modelcubes, axis=0)
+        wdb.set_circumstellar_model(modelcube_composite)
+        return modelcoeffs, modellabels, modelcubes, fmreducs, fmrdi_composite_reduc, modelcube_composite, raw_disk_components, autoscale
+
+    res = ((rdi_reduc.rolls - fmrdi_composite)/sig)[..., roi]
+
+    if q_clip is None:
+        res = np.abs(res)
+    else:
+        low,upp = np.nanpercentile(res, q_clip)
+        res = np.abs(res[(res >= low) & (res <= upp)])
+
+    if clear_each_call:
+        clear_output()
+
+    if count:
+        global counter
+        counter += 1
+        print('Models evaluated: {0: <16}'.format(counter), end='\r')
+
+    return res
 
 
 class EdgeOnSafeScatteredLightDisk(ScatteredLightDisk):
@@ -1035,6 +1486,13 @@ class RingComponent(RawModelComponent):
     are the same as for the arguments of grater_2hg_disk_model. The component's
     parameters are named '<label>_<parameter>' (e.g., 'ring1_r0').
 
+    The radial scale of the ring is set with either r0 (the fiducial radius of
+    the radial density profile) or rpeak (the radius at which the density peaks
+    in the midplane); exactly one of the two must be provided. If rpeak is
+    given, 'ring1_rpeak' is the component's free parameter, and 'ring1_r0'
+    becomes a derived parameter, constrained by an lmfit expression of rpeak,
+    ain, and aout: r0 = rpeak/((-ain/aout)**(1./(2.*(ain-aout)))).
+
     The component's coefficient is the scaling of the unconvolved disk model, 
     which is arbitrary unless the 'flux_max' option is used: with flux_max=1, 
     the model is normalized to a peak (unconvolved) surface brightness of 1
@@ -1044,8 +1502,15 @@ class RingComponent(RawModelComponent):
 
     Parameters
     ----------
-    r0 : float or sequence
-        Fiducial radius in au.
+    r0 : float or sequence, optional
+        Fiducial radius in au. Exactly one of r0 and rpeak must be provided.
+
+    rpeak : float or sequence, optional
+        Alternative to r0: the radius in au at which the dust density peaks in
+        the disk midplane (the semi-major axis, for an eccentric ring).
+        Specified in the same way as r0 (including the default bounds). Exactly
+        one of r0 and rpeak must be provided. The component's r0 is then
+        calculated from rpeak, ain, and aout (see above).
 
     pa, incl, ain, aout, h0, beta, gamma, e, omega : float or sequence, optional
         Position angle, inclination, inner and outer radial density exponents,
@@ -1105,20 +1570,24 @@ class RingComponent(RawModelComponent):
     _scale_keys = ('coeff', 'flux_max')
     _extra_keys = ('xdo', 'ydo', 'flux_max')
 
-    def __init__(self, r0, pa=None, incl=None, ain=None, aout=None, h0=None, beta=None, gamma=None, e=None, omega=None,
+    def __init__(self, r0=None, rpeak=None, pa=None, incl=None, ain=None, aout=None, h0=None, beta=None, gamma=None, e=None, omega=None,
                  g1=None, g2=None, wg1=None, spf='twohg', vary_beta=False, vary_gamma=False, vary_e=False,
                  coplanar_with=None, coeccentric_with=None, halfNbSlices=25, osamp=1, rmax_accuracy=None,
                  label=None, autoscale=None, coeff=None, **extra):
+        if r0 is None and rpeak is None:
+            raise ValueError("One of r0 or rpeak must be provided.")
+        if r0 is not None and rpeak is not None:
+            raise ValueError("Only one of r0 and rpeak can be provided (when rpeak is given, r0 is calculated from it).")
         if spf not in ['twohg', 'onehg', 'isotropic']:
             raise ValueError("spf must be 'twohg', 'onehg', or 'isotropic'")
         unknown = [key for key in extra if key not in self._extra_keys]
         if len(unknown) != 0:
             raise TypeError(f"Unexpected keyword argument(s) for RingComponent: {unknown}. Additional disk parameters can be any of {list(self._extra_keys)}.")
         super().__init__(label=label, osamp=osamp, autoscale=autoscale, coeff=coeff)
-        self.disk_params = dict(r0=r0, pa=pa, incl=incl, ain=ain, aout=aout, h0=h0, beta=beta, gamma=gamma, e=e, omega=omega, g1=g1, g2=g2, wg1=wg1)
+        self.disk_params = dict(r0=r0, rpeak=rpeak, pa=pa, incl=incl, ain=ain, aout=aout, h0=h0, beta=beta, gamma=gamma, e=e, omega=omega, g1=g1, g2=g2, wg1=wg1)
         self.extra_params = dict(extra)
         self.spf = spf
-        self.vary_ring_pars = dict(r0=True, pa=True, incl=True, ain=True, aout=True, h0=True,
+        self.vary_ring_pars = dict(r0=True, rpeak=True, pa=True, incl=True, ain=True, aout=True, h0=True,
                                    beta=vary_beta, gamma=vary_gamma, e=vary_e, omega=vary_e)
         self.coplanar_with = coplanar_with
         self.coeccentric_with = coeccentric_with
@@ -1144,11 +1613,9 @@ class RingComponent(RawModelComponent):
         pars = self.disk_params
         specs = []
 
-        if np.size(pars['r0']) == 3:
-            r0_spec = _parse_param_spec(pars['r0'], vary=self.vary_ring_pars['r0'])
-        else:
-            r0_spec = _parse_param_spec(pars['r0'], default_bounds=(1., 1000.), vary=self.vary_ring_pars['r0'])
-        specs.append(('r0', r0_spec))
+        # Either r0 or rpeak is the free radial parameter; r0 is then derived from rpeak below
+        radius_key = ('r0' if pars['rpeak'] is None else 'rpeak')
+        specs.append((radius_key, _parse_param_spec(pars[radius_key], default_bounds=(1., 1000.), vary=self.vary_ring_pars[radius_key])))
 
         for key, (v0, vmin, vmax) in _RING_PARAM_DEFAULTS.items():
             if key in ties:
@@ -1157,6 +1624,11 @@ class RingComponent(RawModelComponent):
                 specs.append((key, dict(value=v0, min=vmin, max=vmax, vary=self.vary_ring_pars[key])))
             else:
                 specs.append((key, _parse_param_spec(pars[key], default_bounds=(vmin, vmax), vary=self.vary_ring_pars[key])))
+
+        if radius_key == 'rpeak':
+            # Must come after rpeak, ain, and aout: lmfit expressions can only refer to parameters that already exist
+            rpeak, ain, aout = [self.pname(key) for key in ('rpeak', 'ain', 'aout')]
+            specs.append(('r0', dict(expr=f'{rpeak}/((-{ain}/{aout})**(1./(2.*({ain}-{aout}))))')))
 
         # Scattering parameters
         if self.spf == 'isotropic':
@@ -1190,6 +1662,7 @@ class RingComponent(RawModelComponent):
 
     def make_raw_model(self, values, grid):
         rmax_accuracy = (grid.rmax_accuracy if self.rmax_accuracy is None else self.rmax_accuracy)
+        values = {key: value for key, value in values.items() if key != 'rpeak'} # rpeak only sets r0 (see param_specs)
         # Unless it is normalized to a peak value (flux_max), the raw model scales with pixel area; so we
         # correct for oversampling to keep a consistent normalization
         scale = (1. if values.get('flux_max') is not None else self.osamp**2)
