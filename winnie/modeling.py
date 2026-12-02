@@ -1035,6 +1035,13 @@ class RingComponent(RawModelComponent):
     are the same as for the arguments of grater_2hg_disk_model. The component's
     parameters are named '<label>_<parameter>' (e.g., 'ring1_r0').
 
+    The radial scale of the ring is set with either r0 (the fiducial radius of
+    the radial density profile) or rpeak (the radius at which the density peaks
+    in the midplane); exactly one of the two must be provided. If rpeak is
+    given, 'ring1_rpeak' is the component's free parameter, and 'ring1_r0'
+    becomes a derived parameter, constrained by an lmfit expression of rpeak,
+    ain, and aout: r0 = rpeak/((-ain/aout)**(1./(2.*(ain-aout)))).
+
     The component's coefficient is the scaling of the unconvolved disk model, 
     which is arbitrary unless the 'flux_max' option is used: with flux_max=1, 
     the model is normalized to a peak (unconvolved) surface brightness of 1
@@ -1044,8 +1051,15 @@ class RingComponent(RawModelComponent):
 
     Parameters
     ----------
-    r0 : float or sequence
-        Fiducial radius in au.
+    r0 : float or sequence, optional
+        Fiducial radius in au. Exactly one of r0 and rpeak must be provided.
+
+    rpeak : float or sequence, optional
+        Alternative to r0: the radius in au at which the dust density peaks in
+        the disk midplane (the semi-major axis, for an eccentric ring).
+        Specified in the same way as r0 (including the default bounds). Exactly
+        one of r0 and rpeak must be provided. The component's r0 is then
+        calculated from rpeak, ain, and aout (see above).
 
     pa, incl, ain, aout, h0, beta, gamma, e, omega : float or sequence, optional
         Position angle, inclination, inner and outer radial density exponents,
@@ -1105,20 +1119,24 @@ class RingComponent(RawModelComponent):
     _scale_keys = ('coeff', 'flux_max')
     _extra_keys = ('xdo', 'ydo', 'flux_max')
 
-    def __init__(self, r0, pa=None, incl=None, ain=None, aout=None, h0=None, beta=None, gamma=None, e=None, omega=None,
+    def __init__(self, r0=None, rpeak=None, pa=None, incl=None, ain=None, aout=None, h0=None, beta=None, gamma=None, e=None, omega=None,
                  g1=None, g2=None, wg1=None, spf='twohg', vary_beta=False, vary_gamma=False, vary_e=False,
                  coplanar_with=None, coeccentric_with=None, halfNbSlices=25, osamp=1, rmax_accuracy=None,
                  label=None, autoscale=None, coeff=None, **extra):
+        if r0 is None and rpeak is None:
+            raise ValueError("One of r0 or rpeak must be provided.")
+        if r0 is not None and rpeak is not None:
+            raise ValueError("Only one of r0 and rpeak can be provided (when rpeak is given, r0 is calculated from it).")
         if spf not in ['twohg', 'onehg', 'isotropic']:
             raise ValueError("spf must be 'twohg', 'onehg', or 'isotropic'")
         unknown = [key for key in extra if key not in self._extra_keys]
         if len(unknown) != 0:
             raise TypeError(f"Unexpected keyword argument(s) for RingComponent: {unknown}. Additional disk parameters can be any of {list(self._extra_keys)}.")
         super().__init__(label=label, osamp=osamp, autoscale=autoscale, coeff=coeff)
-        self.disk_params = dict(r0=r0, pa=pa, incl=incl, ain=ain, aout=aout, h0=h0, beta=beta, gamma=gamma, e=e, omega=omega, g1=g1, g2=g2, wg1=wg1)
+        self.disk_params = dict(r0=r0, rpeak=rpeak, pa=pa, incl=incl, ain=ain, aout=aout, h0=h0, beta=beta, gamma=gamma, e=e, omega=omega, g1=g1, g2=g2, wg1=wg1)
         self.extra_params = dict(extra)
         self.spf = spf
-        self.vary_ring_pars = dict(r0=True, pa=True, incl=True, ain=True, aout=True, h0=True,
+        self.vary_ring_pars = dict(r0=True, rpeak=True, pa=True, incl=True, ain=True, aout=True, h0=True,
                                    beta=vary_beta, gamma=vary_gamma, e=vary_e, omega=vary_e)
         self.coplanar_with = coplanar_with
         self.coeccentric_with = coeccentric_with
@@ -1144,11 +1162,9 @@ class RingComponent(RawModelComponent):
         pars = self.disk_params
         specs = []
 
-        if np.size(pars['r0']) == 3:
-            r0_spec = _parse_param_spec(pars['r0'], vary=self.vary_ring_pars['r0'])
-        else:
-            r0_spec = _parse_param_spec(pars['r0'], default_bounds=(1., 1000.), vary=self.vary_ring_pars['r0'])
-        specs.append(('r0', r0_spec))
+        # Either r0 or rpeak is the free radial parameter; r0 is then derived from rpeak below
+        radius_key = ('r0' if pars['rpeak'] is None else 'rpeak')
+        specs.append((radius_key, _parse_param_spec(pars[radius_key], default_bounds=(1., 1000.), vary=self.vary_ring_pars[radius_key])))
 
         for key, (v0, vmin, vmax) in _RING_PARAM_DEFAULTS.items():
             if key in ties:
@@ -1157,6 +1173,11 @@ class RingComponent(RawModelComponent):
                 specs.append((key, dict(value=v0, min=vmin, max=vmax, vary=self.vary_ring_pars[key])))
             else:
                 specs.append((key, _parse_param_spec(pars[key], default_bounds=(vmin, vmax), vary=self.vary_ring_pars[key])))
+
+        if radius_key == 'rpeak':
+            # Must come after rpeak, ain, and aout: lmfit expressions can only refer to parameters that already exist
+            rpeak, ain, aout = [self.pname(key) for key in ('rpeak', 'ain', 'aout')]
+            specs.append(('r0', dict(expr=f'{rpeak}/((-{ain}/{aout})**(1./(2.*({ain}-{aout}))))')))
 
         # Scattering parameters
         if self.spf == 'isotropic':
@@ -1190,6 +1211,7 @@ class RingComponent(RawModelComponent):
 
     def make_raw_model(self, values, grid):
         rmax_accuracy = (grid.rmax_accuracy if self.rmax_accuracy is None else self.rmax_accuracy)
+        values = {key: value for key, value in values.items() if key != 'rpeak'} # rpeak only sets r0 (see param_specs)
         # Unless it is normalized to a peak value (flux_max), the raw model scales with pixel area; so we
         # correct for oversampling to keep a consistent normalization
         scale = (1. if values.get('flux_max') is not None else self.osamp**2)

@@ -1,6 +1,8 @@
+import threading
 import astropy.units as u
 from .utils import xy_polar_ang_displacement, c_to_c_osamp, sample_image
 import numpy as np
+from collections import OrderedDict
 from copy import deepcopy
 from sklearn.preprocessing import PolynomialFeatures
 import pysiaf
@@ -68,7 +70,152 @@ def _undistorted_ref_from_detector_ref(
     return c_ref_undist_det
 
 
+class _CoordinateCache:
+    """
+    A small thread-safe least-recently-used cache for the arrays of sampling coordinates that distort_image and
+    undistort_image calculate with pySIAF. These are expensive relative to the interpolation they are used for, but
+    depend only on the geometry (and not on the image), so they can be reused for every image (or model) having the same
+    geometry. The total size of the cached arrays is limited to max_bytes.
+    """
+    def __init__(self, max_bytes):
+        self.max_bytes = int(max_bytes)
+        self.hits = 0
+        self.misses = 0
+        self._entries = OrderedDict()
+        self._nbytes = 0
+        self._lock = threading.Lock()
+
+    def get(self, key):
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                self.misses += 1
+                return None
+            self._entries.move_to_end(key)
+            self.hits += 1
+            return entry[0]
+
+    def put(self, key, value, nbytes):
+        with self._lock:
+            if nbytes > self.max_bytes:
+                return # (an entry that can't fit is simply not kept, rather than emptying the cache for it)
+            replaced = self._entries.pop(key, None)
+            if replaced is not None:
+                self._nbytes -= replaced[1]
+            self._entries[key] = (value, nbytes)
+            self._nbytes += nbytes
+            self._trim()
+
+    def resize(self, max_bytes):
+        with self._lock:
+            self.max_bytes = int(max_bytes)
+            self._trim()
+
+    def clear(self):
+        with self._lock:
+            self._entries.clear()
+            self._nbytes = 0
+            self.hits = self.misses = 0
+
+    def info(self):
+        with self._lock:
+            return dict(entries=len(self._entries), bytes=self._nbytes, max_bytes=self.max_bytes, hits=self.hits, misses=self.misses)
+
+    def _trim(self):
+        while self._nbytes > self.max_bytes:
+            _, (_, nbytes) = self._entries.popitem(last=False)
+            self._nbytes -= nbytes
+
+
+_coordinate_cache = _CoordinateCache(max_bytes=128*2**20)
+
+
+def set_coordinate_cache_size(max_bytes):
+    """
+    Sets the maximum total size, in bytes, of the cache of the sampling coordinates that distort_image and
+    undistort_image calculate with pySIAF (the default is 128 MiB). Entries are discarded, least recently used first, to
+    stay within the limit. A value of 0 disables caching (and empties the cache).
+    """
+    _coordinate_cache.resize(max_bytes)
+
+
+def clear_coordinate_cache():
+    """Empties the cache of the sampling coordinates that distort_image and undistort_image calculate with pySIAF."""
+    _coordinate_cache.clear()
+
+
+def coordinate_cache_info():
+    """
+    Returns a dictionary describing the cache of sampling coordinates: the number of entries, the total size of the
+    entries (bytes), the maximum size (bytes), and the number of times an entry was found (hits) or not (misses).
+    """
+    return _coordinate_cache.info()
+
+
+def _aperture_signature(siaf_ap):
+    """
+    A hashable snapshot of the state of a pySIAF aperture: the values of all of its attributes (which include the
+    coefficients of the distortion polynomials and the reference positions that the coordinate transforms are calculated
+    from). Returns None if the aperture has attributes that can't be captured this way, in which case the coordinates
+    are not cached.
+    """
+    try:
+        items = []
+        for name, value in vars(siaf_ap).items():
+            if isinstance(value, (np.integer, np.floating)):
+                value = value.item()
+            if isinstance(value, float):
+                if value != value:
+                    value = None # (NaNs never compare as equal)
+            elif not isinstance(value, (int, str, type(None))):
+                return None
+            items.append((name, value))
+        return tuple(items)
+    except TypeError: # no __dict__
+        return None
+
+
+def _as_key(x):
+    return None if x is None else tuple(np.asarray(x, dtype=float).ravel().tolist())
+
+
+def _frozen(x, copy=False):
+    x = np.array(x) if copy else np.asarray(x)
+    x.flags.writeable = False
+    return x
+
+
+def _cached_coordinates(kind, siaf_ap, shape, osamp, c_ref_det, c_star, xscale, yscale, posang, compute):
+    """
+    Returns compute() (the sampling coordinates and reference points for an image with the given shape, which are
+    determined by the arguments and by the aperture), reusing the result of an earlier call with the same arguments, for
+    an aperture in the same state, if there is one. The arrays that are returned are read-only.
+    """
+    cache = _coordinate_cache
+    signature = _aperture_signature(siaf_ap) if cache.max_bytes > 0 else None
+    if signature is None:
+        return compute()
+    key = (kind, signature, tuple(shape), float(osamp), _as_key(c_ref_det), _as_key(c_star), float(xscale), float(yscale), float(posang))
+    entry = cache.get(key)
+    if entry is None:
+        entry = compute()
+        cache.put(key, entry, sum(a.nbytes for a in entry))
+    return entry
+
+
 _INTERP_ORDERS = {'nearest': 0, 'linear': 1, 'cubic': 3}
+
+
+def _check_method(method):
+    if method not in _INTERP_ORDERS:
+        raise ValueError(f"method must be one of {list(_INTERP_ORDERS)}")
+
+
+def _pixel_coordinates(x_grid, y_grid, x_samp, y_samp):
+    """Sampling coordinates in units of pixels of an image that is defined on the regular grid of x_grid and y_grid."""
+    x_pix = (x_samp - x_grid[0, 0]) / (x_grid[0, 1] - x_grid[0, 0])
+    y_pix = (y_samp - y_grid[0, 0]) / (y_grid[1, 0] - y_grid[0, 0])
+    return x_pix, y_pix
 
 
 def _interp_image(image, x_grid, y_grid, x_samp, y_samp,
@@ -80,14 +227,15 @@ def _interp_image(image, x_grid, y_grid, x_samp, y_samp,
     median of the image prior to interpolation, and any samples whose linearly interpolated non-finite indicator exceeds
     prop_threshold are set to NaN.
     """
-    if method not in _INTERP_ORDERS:
-        raise ValueError(f"method must be one of {list(_INTERP_ORDERS)}")
+    x_pix, y_pix = _pixel_coordinates(x_grid, y_grid, x_samp, y_samp)
+    return _interp_image_pix(image, x_pix, y_pix, method=method, fill_value=fill_value, prop_nans=prop_nans, prop_threshold=prop_threshold, device=device)
+
+
+def _interp_image_pix(image, x_pix, y_pix, method='cubic', fill_value=0., prop_nans=True, prop_threshold=0.1, device=None):
+    """As _interp_image, but with the sampling coordinates given in units of pixels of image."""
+    _check_method(method)
     order = _INTERP_ORDERS[method]
     image = np.asarray(image)
-
-    # Sampling coordinates in units of pixels of image
-    x_pix = (x_samp - x_grid[0, 0]) / (x_grid[0, 1] - x_grid[0, 0])
-    y_pix = (y_samp - y_grid[0, 0]) / (y_grid[1, 0] - y_grid[0, 0])
 
     if (prop_nans) and (order == 3):
         nans = ~np.isfinite(image)
@@ -99,6 +247,143 @@ def _interp_image(image, x_grid, y_grid, x_samp, y_samp,
     im_out = sample_image(np.where(nans, np.nanmedian(image), image), x_pix, y_pix, order=order, cval=fill_value, device=device)
     nans_out = sample_image(nans.astype(float), x_pix, y_pix, order=1, cval=0, device=device) > prop_threshold
     return np.where(nans_out, np.nan, im_out)
+
+
+def _distort_coordinates(siaf_ap, shape, osamp, c_ref_det, c_star, xscale, yscale, posang_out):
+    """
+    The pixel coordinates in the (north-up, undistorted) input image at which distort_image samples to produce each
+    pixel of the output image, plus the reference points: the location of the input reference point after rotation and
+    distortion, the reference point in the undistorted detector frame, and the center of rotation.
+    """
+    c_ref0 = np.array([siaf_ap.XSciRef, siaf_ap.YSciRef], dtype=float) - 1
+
+    x_grid, y_grid = _make_coord_grid(shape, osamp=osamp)
+
+    c_ref_undist_det = _undistorted_ref_from_detector_ref(
+        siaf_ap,
+        c_ref_det,
+        c_star,
+        xscale,
+        yscale,
+    )
+
+    if c_star is None:
+        c_rot = c_ref_undist_det
+    else:
+        c_rot = np.asarray(c_star, dtype=float)
+
+    # Distorted detector output coordinates -> ideal coordinates.
+    x_idl, y_idl = siaf_ap.sci_to_idl(
+        x_grid - c_ref_det[0] + c_ref0[0] + 1,
+        y_grid - c_ref_det[1] + c_ref0[1] + 1,
+    )
+
+    # Ideal coordinates -> intermediate undistorted detector-frame coordinates.
+    x_undist_det = x_idl / xscale + c_ref_undist_det[0]
+    y_undist_det = y_idl / yscale + c_ref_undist_det[1]
+
+    # Intermediate detector-frame coordinates -> north-up input coordinates.
+    #
+    # This is intentionally after the SIAF inverse, not before it.
+    if posang_out != 0:
+        x_in, y_in = xy_polar_ang_displacement(
+            x_undist_det,
+            y_undist_det,
+            posang_out,
+            *c_rot
+        )
+    else:
+        x_in = x_undist_det
+        y_in = y_undist_det
+
+    x_pix, y_pix = _pixel_coordinates(x_grid, y_grid, x_in, y_in)
+
+    if posang_out != 0:
+        x_ref_undet, y_ref_undet = xy_polar_ang_displacement(
+            c_ref_undist_det[0],
+            c_ref_undist_det[1],
+            -posang_out,
+            *c_rot
+        )
+    else:
+        x_ref_undet = c_ref_undist_det[0]
+        y_ref_undet = c_ref_undist_det[1]
+
+    x_ref_idl = (x_ref_undet - c_ref_undist_det[0]) * xscale
+    y_ref_idl = (y_ref_undet - c_ref_undist_det[1]) * yscale
+
+    x_ref_sci, y_ref_sci = siaf_ap.idl_to_sci(x_ref_idl, y_ref_idl)
+
+    c_ref_out = np.array([
+        x_ref_sci - c_ref0[0] - 1 + c_ref_det[0],
+        y_ref_sci - c_ref0[1] - 1 + c_ref_det[1],
+    ])
+
+    return _frozen(x_pix), _frozen(y_pix), _frozen(c_ref_out, copy=True), _frozen(c_ref_undist_det, copy=True), _frozen(c_rot, copy=True)
+
+
+def _undistort_coordinates(siaf_ap, shape, osamp, c_ref_det, c_star, xscale, yscale, posang_in):
+    """
+    The pixel coordinates in the (distorted, not yet derotated) input image at which undistort_image samples to produce
+    each pixel of the output image, plus the reference points: the location of the reference point in the final
+    derotated output frame, the reference point in the undistorted detector frame, and the center of rotation.
+    """
+    c_ref0 = np.array([siaf_ap.XSciRef, siaf_ap.YSciRef], dtype=float) - 1
+
+    x_grid, y_grid = _make_coord_grid(shape, osamp=osamp)
+
+    c_ref_undist_det = _undistorted_ref_from_detector_ref(
+        siaf_ap,
+        c_ref_det,
+        c_star,
+        xscale,
+        yscale,
+    )
+
+    if c_star is None:
+        c_rot = c_ref_undist_det
+    else:
+        c_rot = np.asarray(c_star, dtype=float)
+
+    if posang_in != 0:
+        x_undist_det, y_undist_det = xy_polar_ang_displacement(
+            x_grid,
+            y_grid,
+            -posang_in,
+            *c_rot
+        )
+    else:
+        x_undist_det = x_grid
+        y_undist_det = y_grid
+
+    # Intermediate undistorted detector-frame pixels -> ideal coordinates.
+    x_idl = (x_undist_det - c_ref_undist_det[0]) * xscale
+    y_idl = (y_undist_det - c_ref_undist_det[1]) * yscale
+
+    # Ideal coordinates -> distorted SIAF science coordinates.
+    x_sci, y_sci = siaf_ap.idl_to_sci(x_idl, y_idl)
+
+    # SIAF science coordinates -> input distorted image pixel coordinates.
+    x_in = x_sci - c_ref0[0] - 1 + c_ref_det[0]
+    y_in = y_sci - c_ref0[1] - 1 + c_ref_det[1]
+
+    x_pix, y_pix = _pixel_coordinates(x_grid, y_grid, x_in, y_in)
+
+    # Location of the undistorted detector-frame reference point after the
+    # final derotation to north-up.
+    if posang_in != 0:
+        c_ref_out = np.array(
+            xy_polar_ang_displacement(
+                c_ref_undist_det[0],
+                c_ref_undist_det[1],
+                posang_in,
+                *c_rot
+            )
+        )
+    else:
+        c_ref_out = c_ref_undist_det.copy()
+
+    return _frozen(x_pix), _frozen(y_pix), _frozen(c_ref_out, copy=True), _frozen(c_ref_undist_det, copy=True), _frozen(c_rot, copy=True)
 
 
 def distort_image(
@@ -134,6 +419,10 @@ def distort_image(
     torch.device; if None, the default device is used: see winnie.backend).
     method may be 'nearest', 'linear', or 'cubic' (bicubic).
 
+    The sampling coordinates are calculated with pySIAF (on the CPU), which is
+    slow relative to the interpolation, so they are cached for reuse with any
+    other image having the same geometry (see set_coordinate_cache_size).
+
     Returns
     -------
     image_dist : 2D ndarray
@@ -145,91 +434,35 @@ def distort_image(
     info : dict, optional
         Returned if return_info=True.
     """
+    _check_method(method)
     image = np.asarray(image)
     c_ref_det = np.asarray(c_ref, dtype=float)
 
     xscale_in, yscale_in = _parse_pxscale(pxscale_in, siaf_ap)
 
-    c_ref0 = np.array([siaf_ap.XSciRef, siaf_ap.YSciRef], dtype=float) - 1
-
-    x_grid, y_grid = _make_coord_grid(image.shape, osamp=osamp)
-
-    c_ref_undist_det = _undistorted_ref_from_detector_ref(
-        siaf_ap,
-        c_ref_det,
-        c_star,
-        xscale_in,
-        yscale_in,
+    x_pix, y_pix, c_ref_out, c_ref_undist_det, c_rot = _cached_coordinates(
+        'distort', siaf_ap, image.shape, osamp, c_ref_det, c_star, xscale_in, yscale_in, posang_out,
+        lambda: _distort_coordinates(siaf_ap, image.shape, osamp, c_ref_det, c_star, xscale_in, yscale_in, posang_out)
     )
 
-    if c_star is None:
-        c_rot = c_ref_undist_det
-    else:
-        c_rot = np.asarray(c_star, dtype=float)
-
-    # Distorted detector output coordinates -> ideal coordinates.
-    x_idl, y_idl = siaf_ap.sci_to_idl(
-        x_grid - c_ref_det[0] + c_ref0[0] + 1,
-        y_grid - c_ref_det[1] + c_ref0[1] + 1,
-    )
-
-    # Ideal coordinates -> intermediate undistorted detector-frame coordinates.
-    x_undist_det = x_idl / xscale_in + c_ref_undist_det[0]
-    y_undist_det = y_idl / yscale_in + c_ref_undist_det[1]
-
-    # Intermediate detector-frame coordinates -> north-up input coordinates.
-    #
-    # This is intentionally after the SIAF inverse, not before it.
-    if posang_out != 0:
-        x_in, y_in = xy_polar_ang_displacement(
-            x_undist_det,
-            y_undist_det,
-            posang_out,
-            *c_rot
-        )
-    else:
-        x_in = x_undist_det
-        y_in = y_undist_det
-
-    image_dist = _interp_image(
+    image_dist = _interp_image_pix(
         image,
-        x_grid,
-        y_grid,
-        x_in,
-        y_in,
+        x_pix,
+        y_pix,
         method=method,
         fill_value=fill_value,
         prop_nans=False,
         device=device
     )
 
-    if posang_out != 0:
-        x_ref_undet, y_ref_undet = xy_polar_ang_displacement(
-            c_ref_undist_det[0],
-            c_ref_undist_det[1],
-            -posang_out,
-            *c_rot
-        )
-    else:
-        x_ref_undet = c_ref_undist_det[0]
-        y_ref_undet = c_ref_undist_det[1]
-
-    x_ref_idl = (x_ref_undet - c_ref_undist_det[0]) * xscale_in
-    y_ref_idl = (y_ref_undet - c_ref_undist_det[1]) * yscale_in
-
-    x_ref_sci, y_ref_sci = siaf_ap.idl_to_sci(x_ref_idl, y_ref_idl)
-
-    c_ref_out = np.array([
-        x_ref_sci - c_ref0[0] - 1 + c_ref_det[0],
-        y_ref_sci - c_ref0[1] - 1 + c_ref_det[1],
-    ])
+    c_ref_out = c_ref_out.copy() # (the cached arrays are read-only)
 
     if return_info:
         info = {
             "c_ref_det": c_ref_det,
-            "c_ref_undist_det": c_ref_undist_det,
+            "c_ref_undist_det": c_ref_undist_det.copy(),
             "c_ref_out": c_ref_out,
-            "c_rot": c_rot,
+            "c_rot": c_rot.copy(),
             "posang_out": posang_out,
         }
         return image_dist, c_ref_out, info
@@ -267,6 +500,10 @@ def undistort_image(
     torch.device; if None, the default device is used: see winnie.backend).
     method may be 'nearest', 'linear', or 'cubic' (bicubic).
 
+    The sampling coordinates are calculated with pySIAF (on the CPU), which is
+    slow relative to the interpolation, so they are cached for reuse with any
+    other image having the same geometry (see set_coordinate_cache_size).
+
     Returns
     -------
     image_undist : 2D ndarray
@@ -278,82 +515,35 @@ def undistort_image(
     info : dict, optional
         Returned if return_info=True.
     """
+    _check_method(method)
     image = np.asarray(image)
     c_ref_det = np.asarray(c_ref, dtype=float)
 
     xscale_out, yscale_out = _parse_pxscale(pxscale_out, siaf_ap)
 
-    c_ref0 = np.array([siaf_ap.XSciRef, siaf_ap.YSciRef], dtype=float) - 1
-
-    x_grid, y_grid = _make_coord_grid(image.shape, osamp=osamp)
-
-    c_ref_undist_det = _undistorted_ref_from_detector_ref(
-        siaf_ap,
-        c_ref_det,
-        c_star,
-        xscale_out,
-        yscale_out,
+    x_pix, y_pix, c_ref_out, c_ref_undist_det, c_rot = _cached_coordinates(
+        'undistort', siaf_ap, image.shape, osamp, c_ref_det, c_star, xscale_out, yscale_out, posang_in,
+        lambda: _undistort_coordinates(siaf_ap, image.shape, osamp, c_ref_det, c_star, xscale_out, yscale_out, posang_in)
     )
 
-    if c_star is None:
-        c_rot = c_ref_undist_det
-    else:
-        c_rot = np.asarray(c_star, dtype=float)
-
-    if posang_in != 0:
-        x_undist_det, y_undist_det = xy_polar_ang_displacement(
-            x_grid,
-            y_grid,
-            -posang_in,
-            *c_rot
-        )
-    else:
-        x_undist_det = x_grid
-        y_undist_det = y_grid
-
-    # Intermediate undistorted detector-frame pixels -> ideal coordinates.
-    x_idl = (x_undist_det - c_ref_undist_det[0]) * xscale_out
-    y_idl = (y_undist_det - c_ref_undist_det[1]) * yscale_out
-
-    # Ideal coordinates -> distorted SIAF science coordinates.
-    x_sci, y_sci = siaf_ap.idl_to_sci(x_idl, y_idl)
-
-    # SIAF science coordinates -> input distorted image pixel coordinates.
-    x_in = x_sci - c_ref0[0] - 1 + c_ref_det[0]
-    y_in = y_sci - c_ref0[1] - 1 + c_ref_det[1]
-
-    image_undist = _interp_image(
+    image_undist = _interp_image_pix(
         image,
-        x_grid,
-        y_grid,
-        x_in,
-        y_in,
+        x_pix,
+        y_pix,
         method=method,
         fill_value=fill_value,
         prop_nans=True,
         device=device
     )
 
-    # Location of the undistorted detector-frame reference point after the
-    # final derotation to north-up.
-    if posang_in != 0:
-        c_ref_out = np.array(
-            xy_polar_ang_displacement(
-                c_ref_undist_det[0],
-                c_ref_undist_det[1],
-                posang_in,
-                *c_rot
-            )
-        )
-    else:
-        c_ref_out = c_ref_undist_det.copy()
+    c_ref_out = c_ref_out.copy() # (the cached arrays are read-only)
 
     if return_info:
         info = {
             "c_ref_det": c_ref_det,
-            "c_ref_undist_det": c_ref_undist_det,
+            "c_ref_undist_det": c_ref_undist_det.copy(),
             "c_ref_out": c_ref_out,
-            "c_rot": c_rot,
+            "c_rot": c_rot.copy(),
             "posang_in": posang_in,
         }
         return image_undist, c_ref_out, info

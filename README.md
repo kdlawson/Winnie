@@ -151,8 +151,10 @@ Winnie (e.g., `WINNIE_DEVICE=cpu`). Notes:
 
 ### Current limitations:
 
-- The pixel coordinates used for distortion correction come from pySIAF, which runs on the CPU, so
-  distortion correction and distorted model convolution are not fully accelerated.
+- The pixel coordinates used for distortion correction come from pySIAF, which runs on the CPU. They are cached
+  (up to 128 MiB by default; see `winnie.distortion.set_coordinate_cache_size`), so they are only calculated the first
+  time a particular geometry is encountered (e.g., when forward modeling, or when reducing the same data repeatedly), but
+  that first calculation is not accelerated.
 
 - winnie.SpaceRDI should propagate pixel-wise uncertainties from the ERR FITS extensions by default. However, a) these neglect speckle noise / speckle residuals, and b) the current SpaceKLIP ramp fitting with pseudo reference pixels significantly reduces noise but doesn't change the noise maps versus the standard pipeline — so these (generally) overestimate the noise. In other words, these are not statistically robust currently, but may still be useful for relative comparisons.
 
