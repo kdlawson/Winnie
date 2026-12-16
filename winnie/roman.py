@@ -682,6 +682,39 @@ class RCConvolution(SpaceConvolution):
     def calc_psf_shift(self, *args, **kwargs):
         self._psf_shift = None
 
+    def point_source_cube(self, dxy, flux=1.):
+        """
+        Point-source model per SCI roll: the nearest grid PSF shifted to the
+        source position, times the mask transmission there, binned to the
+        detector. Unlike convolving a narrow raw model, the PSF shape is not
+        snapped to the grid sample, so the fitted position and flux are not
+        biased by the grid spacing.
+
+        Parameters
+        ----------
+        dxy: array
+            North-up offset [dx, dy] from the star in arcsec (+x west, +y north).
+        flux: float
+            Unocculted total, in the units of the output cube.
+
+        Returns
+        -------
+        cube: ndarray
+            (nrolls, ny, nx), in the (cropped) frame of convolve_model.
+        """
+        o, n = self.osamp, self.psfs.shape[-1]
+        shape_osamp = (self.ny*o, self.nx*o)
+        cube = np.zeros((len(self.posangs_sci), self.ny, self.nx))
+        for i, posang in enumerate(self.posangs_sci):
+            xy = self.c_star + np.asarray(xy_polar_ang_displacement(*dxy, -posang))/self.pxscale.value
+            xy_osamp = c_to_c_osamp(xy, o)
+            ix, iy = np.clip(np.round(xy_osamp).astype(int), 0, np.array(shape_osamp[::-1]) - 1)
+            t = ndimage.map_coordinates(self.coron_tmaps_osamp[i], xy_osamp[::-1, None], order=1)[0]
+            psf = pad_or_crop_image(self.psfs[self.psf_inds_osamp[i][iy, ix]], shape_osamp,
+                                    cent=((n - 1)/2, (n - 1)/2), new_cent=xy_osamp, cval0=0.)
+            cube[i] = flux*t*psf.reshape(self.ny, o, self.nx, o).sum(axis=(1, 3))
+        return cube
+
     def __getstate__(self):
         # Always pickle the grid: refetching on unpickle would lose a custom grid.
         efficient_saving, self.efficient_saving = self.efficient_saving, False

@@ -107,6 +107,23 @@ def test_convolve_point_source(rdi, sep_px, pa_deg):
         assert np.hypot(*(_centroid(im, xy) - xy)) < 0.05
 
 
+@pytest.mark.parametrize('crop', [None, [41, 41]])
+def test_point_source_cube(rdi, crop):
+    _prepare(rdi)
+    conv = rdi.convolver
+    conv._coron_tmaps_osamp = conv._coron_tmaps_osamp*0.5  # flat 0.5 transmission: unit total for flux=2
+    rdi.set_crop(crop)
+    sep_px, pa_deg = 9.3, 200.0
+    dxy = sep_px*rdi.pxscale.value*np.array([-np.sin(np.deg2rad(pa_deg)), np.cos(np.deg2rad(pa_deg))])
+    cube = conv.point_source_cube(dxy, flux=2.)
+    assert cube.shape == rdi.imcube_sci.shape
+    for im, roll in zip(cube, rdi._posangs_sci):
+        theta = np.deg2rad(pa_deg - roll)
+        xy = rdi.c_star + sep_px*np.array([-np.sin(theta), np.cos(theta)])
+        assert np.isclose(im.sum(), 1., rtol=1e-3)
+        assert np.hypot(*(_centroid(im, xy) - xy)) < 0.02
+
+
 def test_forward_model(rdi):
     # Grid width chosen so grid PSF convolved with the model Gaussian (sigma 0.5) has the planet's FWHM.
     rdi.prepare_convolution(osamp=OSAMP, fov_pixels=FOV, grid_kwargs=dict(fwhm=np.sqrt(FWHM**2 - 8*np.log(2)*0.5**2)))
