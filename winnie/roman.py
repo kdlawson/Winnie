@@ -22,9 +22,11 @@ from .utils import ang_size_to_px_size, c_to_c_osamp, pad_or_crop_image, xy_pola
 RC_CWAVEL = {'1': 0.575, '2': 0.660, '3': 0.730, '4': 0.825}
 RC_DIAMETER = 2.36*u.meter
 
-# Default corgisim PSF grid (lambda/D, deg): r=0, then 0.25 steps to 4.5 and 0.5 steps to 11, every 15 deg.
-RC_GRID_RVALS = (0., *np.round(np.arange(1.5, 4.51, 0.25), 2), *np.round(np.arange(5., 11.01, 0.5), 2))
-RC_GRID_THVALS = tuple(np.arange(0., 360., 15.))
+# Default corgisim PSF grid (lambda/D, deg): every 0.5 lambda/D to 12.5, plus 12.75, every 10 deg (layout
+# U0.5_a10 from the HLC band 1 PSF-grid study; the rings under the mask set the transmission map there).
+RC_GRID_RVALS = (*np.round(np.arange(0., 12.51, 0.5), 2), 12.75)
+RC_GRID_THVALS = tuple(np.arange(0., 360., 10.))
+RC_GRID_FOV = 61  # PSF size in detector pixels; 41 drops ~3% of a disk's 3-9 lambda/D flux in the PSF halo
 RC_GRID_CACHE_DIR = os.path.join(os.path.expanduser('~'), '.winnie', 'rc_psfgrids')
 
 
@@ -377,7 +379,7 @@ def _package_version(name):
         return 'none'
 
 
-def rc_psf_grid_key(optics, rvals_lamd=RC_GRID_RVALS, thvals_deg=RC_GRID_THVALS, osamp=2, fov_pixels=41,
+def rc_psf_grid_key(optics, rvals_lamd=RC_GRID_RVALS, thvals_deg=RC_GRID_THVALS, osamp=2, fov_pixels=RC_GRID_FOV,
                     source_spectrum=None, subsample=3, sample_fn=None):
     """Hash of every input that changes a corgisim PSF grid (used for its cache file name)."""
     skip = ('output_dim', 'final_sampling_m', 'source_x_offset_mas', 'source_y_offset_mas')
@@ -392,7 +394,7 @@ def rc_psf_grid_key(optics, rvals_lamd=RC_GRID_RVALS, thvals_deg=RC_GRID_THVALS,
                  _package_version('corgisim'), _package_version('roman_preflight_proper'))
 
 
-def rc_psf_grid_samples(optics, rvals_lamd=RC_GRID_RVALS, thvals_deg=RC_GRID_THVALS, osamp=2, fov_pixels=41,
+def rc_psf_grid_samples(optics, rvals_lamd=RC_GRID_RVALS, thvals_deg=RC_GRID_THVALS, osamp=2, fov_pixels=RC_GRID_FOV,
                         source_spectrum=None, subsample=3, cache_dir=None, show_progress=True, sample_fn=None):
     """
     Noiseless corgisim PSF grid on a polar grid about the mask center, cached
@@ -573,7 +575,7 @@ def _rc_grid(optics, grid_file, **kwargs):
     return rc_psf_grid_samples(optics, **kwargs)
 
 
-def generate_rc_psf_grid(inst, source_spectrum=None, shift=None, osamp=2, fov_pixels=41, show_progress=True,
+def generate_rc_psf_grid(inst, source_spectrum=None, shift=None, osamp=2, fov_pixels=RC_GRID_FOV, show_progress=True,
                          optics=None, rvals_lamd=RC_GRID_RVALS, thvals_deg=RC_GRID_THVALS, subsample=3,
                          cache_dir=None, sample_fn=None, grid_file=None):
     """
@@ -598,7 +600,7 @@ def generate_rc_psf_grid(inst, source_spectrum=None, shift=None, osamp=2, fov_pi
 
 
 def rc_transmission_map(inst, c_coron, osamp=2, shape=None, return_oversample=True, posang=0, c_star=None,
-                        nd_squares=None, optics=None, fov_pixels=41, source_spectrum=None, grid_file=None,
+                        nd_squares=None, optics=None, fov_pixels=RC_GRID_FOV, source_spectrum=None, grid_file=None,
                         **grid_kwargs):
     """
     Coronagraph transmission map (FPM and field stop) from the throughput of
